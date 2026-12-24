@@ -20,8 +20,8 @@ on:
       - '**/*.md'
       - 'docs/**'
   schedule:
-    # Check upstream fxfall/ZWRT every 4 hours
-    - cron: '17 */4 * * *'
+    # Sync upstream fxfall/ZWRT and build every 3 days (04:17 UTC / 12:17 CST)
+    - cron: '17 4 */3 * *'
 
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
@@ -42,7 +42,14 @@ jobs:
       source_repo: ${{ steps.resolve.outputs.source_repo }}
       source_kind: ${{ steps.resolve.outputs.source_kind }}
     steps:
-      - name: Check upstream for updates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.source == 'upstream')
+        with:
+          ref: next
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - name: Sync upstream and check for updates
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -65,17 +72,21 @@ jobs:
             exit 0
           fi
 
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            source_choice="${{ inputs.source }}"
-            force="${{ inputs.force }}"
-            if [[ "$source_choice" == "fork" ]]; then
-              echo "should_build=true" >> "$GITHUB_OUTPUT"
-              echo "source_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-              echo "source_repo=$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
-              echo "source_kind=fork" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            if [[ "$force" != "true" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "${{ inputs.source }}" == "fork" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "source_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "source_repo=$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+            echo "source_kind=fork" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}"
+          upstream_sha=$(git rev-parse FETCH_HEAD)
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "Repository is already up to date with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_sha})."
+            if [[ "$GITHUB_EVENT_NAME" == "schedule" || "${{ inputs.force }}" != "true" ]]; then
               seen=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq '.[].body // ""' | grep -Fc "<!-- upstream-sha: ${upstream_sha} -->" || true)
               seen=${seen:-0}
               if [[ "$seen" -gt 0 ]]; then
@@ -85,19 +96,30 @@ jobs:
               fi
             fi
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "source_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
-            echo "source_repo=$UPSTREAM_REPO" >> "$GITHUB_OUTPUT"
-            echo "source_kind=upstream" >> "$GITHUB_OUTPUT"
+            echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "source_repo=$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+            echo "source_kind=fork" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          seen=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq '.[].body // ""' | grep -Fc "<!-- upstream-sha: ${upstream_sha} -->" || true)
-          seen=${seen:-0}
-          if [[ "$seen" -gt 0 ]]; then
-            echo "Upstream commit ${upstream_sha} already released; skipping build."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          echo "New upstream commits detected (${upstream_sha}); syncing into ${GITHUB_REPOSITORY}@next..."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-ff --no-edit -m "chore: sync upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_sha:0:8}) [skip ci]" FETCH_HEAD; then
+            git merge --abort || true
+            echo "::error::Merge conflict while syncing ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}. Please resolve conflicts manually."
+            exit 1
+          fi
+
+          if git push origin HEAD:refs/heads/next; then
+            synced_sha=$(git rev-parse HEAD)
+            echo "Synced ${GITHUB_REPOSITORY}@next to ${synced_sha} (includes upstream ${upstream_sha})."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "source_sha=$synced_sha" >> "$GITHUB_OUTPUT"
+            echo "source_repo=$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+            echo "source_kind=fork" >> "$GITHUB_OUTPUT"
           else
-            echo "New upstream commit detected: ${upstream_sha}"
+            echo "::warning::Could not push upstream sync to ${GITHUB_REPOSITORY}@next (if upstream modified .github/workflows/, add a PAT secret named UPSTREAM_SYNC_TOKEN with repo and workflow scopes). Building upstream ${upstream_sha} directly."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "source_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
             echo "source_repo=$UPSTREAM_REPO" >> "$GITHUB_OUTPUT"
@@ -324,7 +346,11 @@ jobs:
           - 下载后请对照 sha256sums 校验固件。
           ${marker}
           EOF
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          release_target="$GITHUB_SHA"
+          if [[ "$SOURCE_KIND" == "fork" ]]; then
+            release_target="$SOURCE_SHA"
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$release_target" \
             --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" \
             *-skyworth_sk-d840l-initramfs.itb *-skyworth_sk-d840l-squashfs-sysupgrade-r*.bin sha256sums
           echo "[下载 SK-D840L 固件]($source/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
