@@ -20,8 +20,8 @@ on:
       - '**/*.md'
       - 'docs/**'
   schedule:
-    # Sync upstream fxfall/ZWRT and build every 3 days (04:17 UTC / 12:17 CST)
-    - cron: '17 4 */3 * *'
+    # Sync upstream fxfall/ZWRT and build every 7 days (04:17 UTC / 12:17 CST)
+    - cron: '17 4 */7 * *'
 
 permissions:
   contents: read
